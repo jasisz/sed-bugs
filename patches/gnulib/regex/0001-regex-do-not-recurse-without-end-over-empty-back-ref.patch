@@ -1,0 +1,159 @@
+From f28e837e1bb169dab2496493a613d34629d99975 Mon Sep 17 00:00:00 2001
+From: jasisz <jasisz@gmail.com>
+Date: Wed, 9 Dec 2026 06:56:50 +0100
+Subject: [PATCH] regex: do not recurse without end over empty back-references
+
+regexec overflowed the stack on '()(\1\1)+' and on '()\1++' (glibc
+bug 18037), whatever the string, with or without REG_NOSUB.
+
+Two functions that prune the states follow a back-reference that
+matches the empty string to the node after it, at the same string
+index, and each is guarded only against coming straight back to the
+node it started from:
+
+check_dst_limits_calc_pos_1 does not recurse when the destination
+is the node it came from ("a regex that exhibits this behavior is
+()\1*\1*").  With two back-references in a repetition it goes from
+the first to the second and back.  Keep the chain of the entries
+that the recursion is following, and do not follow one that is
+already in it: going round again cannot find a subexpression that
+the first round did not.
+
+sift_states_bkref skips the back-reference node that the sifting
+context came from ("Avoid infinite loop for the REs like ()\1+").
+With two such nodes they take turns.  Each call adds its entry to
+the limits of the context that it sifts with, so an entry that is
+already among the limits is one that a caller is sifting for: skip
+it.
+
+* lib/regexec.c (struct re_bkref_chain): New type.
+(check_dst_limits_calc_pos_1): New argument CHAIN.  Do not follow
+an entry that is in it.
+(check_dst_limits_calc_pos): Pass an empty one.
+(sift_states_bkref): Skip an entry that is among the limits.
+* tests/test-regex.c (tests): Add cases.
+---
+ ChangeLog          | 10 ++++++++++
+ lib/regexec.c      | 35 +++++++++++++++++++++++++++++++----
+ tests/test-regex.c |  7 +++++++
+ 3 files changed, 48 insertions(+), 4 deletions(-)
+
+diff --git a/ChangeLog b/ChangeLog
+index 3cc8b2d94d..1121ce4814 100644
+--- a/ChangeLog
++++ b/ChangeLog
+@@ -1,3 +1,13 @@
++2026-12-09  jasisz  <jasisz@gmail.com>
++
++	regex: do not recurse without end over empty back-references
++	* lib/regexec.c (struct re_bkref_chain): New type.
++	(check_dst_limits_calc_pos_1): New argument CHAIN.  Do not follow
++	an entry that is in it.
++	(check_dst_limits_calc_pos): Pass an empty one.
++	(sift_states_bkref): Skip an entry that is among the limits.
++	* tests/test-regex.c (tests): Add cases.
++
+ 2026-12-07  Paul Eggert  <eggert@cs.ucla.edu>
+ 
+ 	quotearg: beware xalloc_die recursion
+diff --git a/lib/regexec.c b/lib/regexec.c
+index def8202d14..4b22388406 100644
+--- a/lib/regexec.c
++++ b/lib/regexec.c
+@@ -86,9 +86,11 @@ static bool check_dst_limits (const re_match_context_t *mctx,
+ 			      const re_node_set *limits,
+ 			      Idx dst_node, Idx dst_idx, Idx src_node,
+ 			      Idx src_idx);
++struct re_bkref_chain;
+ static int check_dst_limits_calc_pos_1 (const re_match_context_t *mctx,
+ 					int boundaries, Idx subexp_idx,
+-					Idx from_node, Idx bkref_idx);
++					Idx from_node, Idx bkref_idx,
++					const struct re_bkref_chain *chain);
+ static int check_dst_limits_calc_pos (const re_match_context_t *mctx,
+ 				      Idx limit, Idx subexp_idx,
+ 				      Idx node, Idx str_idx,
+@@ -1949,9 +1951,18 @@ check_dst_limits (const re_match_context_t *mctx, const re_node_set *limits,
+   return false;
+ }
+ 
++/* The back-reference entries that check_dst_limits_calc_pos_1 is
++   following, the last one first.  */
++struct re_bkref_chain
++{
++  const struct re_backref_cache_entry *ent;
++  const struct re_bkref_chain *up;
++};
++
+ static int
+ check_dst_limits_calc_pos_1 (const re_match_context_t *mctx, int boundaries,
+-			     Idx subexp_idx, Idx from_node, Idx bkref_idx)
++			     Idx subexp_idx, Idx from_node, Idx bkref_idx,
++			     const struct re_bkref_chain *chain)
+ {
+   const re_dfa_t *const dfa = mctx->dfa;
+   const re_node_set *eclosures = dfa->eclosures + from_node;
+@@ -1996,9 +2007,21 @@ check_dst_limits_calc_pos_1 (const re_match_context_t *mctx, int boundaries,
+ 			return 0;
+ 		    }
+ 
++		  /* Likewise if this entry is already being followed,
++		     through other back-references that match the empty
++		     string, as in ()(\1\1)+: going round again finds
++		     nothing new.  */
++		  const struct re_bkref_chain *c;
++		  for (c = chain; c != NULL; c = c->up)
++		    if (c->ent == ent)
++		      break;
++		  if (c != NULL)
++		    continue;
++
++		  struct re_bkref_chain link = { ent, chain };
+ 		  cpos =
+ 		    check_dst_limits_calc_pos_1 (mctx, boundaries, subexp_idx,
+-						 dst, bkref_idx);
++						 dst, bkref_idx, &link);
+ 		  if (cpos == -1 /* && (boundaries & 1) */)
+ 		    return -1;
+ 		  if (cpos == 0 && (boundaries & 2))
+@@ -2053,7 +2076,7 @@ check_dst_limits_calc_pos (const re_match_context_t *mctx, Idx limit,
+ 
+   /* Else, examine epsilon closure.  */
+   return check_dst_limits_calc_pos_1 (mctx, boundaries, subexp_idx,
+-				      from_node, bkref_idx);
++				      from_node, bkref_idx, NULL);
+ }
+ 
+ /* Check the limitations of sub expressions LIMITS, and remove the nodes
+@@ -2187,6 +2210,10 @@ sift_states_bkref (const re_match_context_t *mctx, re_sift_context_t *sctx,
+ 
+ 	  if (entry->node != node)
+ 	    continue;
++	  /* Avoid infinite recursion for the REs like "()(\1\1)+": this
++	     entry is already being sifted for, by a caller.  */
++	  if (re_node_set_contains (&sctx->limits, enabled_idx))
++	    continue;
+ 	  subexp_len = entry->subexp_to - entry->subexp_from;
+ 	  to_idx = str_idx + subexp_len;
+ 	  dst_node = (subexp_len ? dfa->nexts[node]
+diff --git a/tests/test-regex.c b/tests/test-regex.c
+index b0a22b54f4..0d50004ae9 100644
+--- a/tests/test-regex.c
++++ b/tests/test-regex.c
+@@ -88,6 +88,13 @@ static struct
+   { "a()d(b)\\1c\\2", "adbcb", REG_EXTENDED, 3, { { 0, 5 }, { 1, 1 }, { 2, 3 } } },
+   { "a(b())\\2\\1", "abbbb", REG_EXTENDED, 3, { { 0, 3 }, { 1, 2 }, { 2, 2 } } },
+   { "(bb())\\2\\1", "bbbb", REG_EXTENDED, 3, { { 0, 4 }, { 0, 2 }, { 2, 2 } } },
++  /* Two back-references that match the empty string at one index: the
++     pruning of the states recursed without end (glibc bug 18037).  */
++  { "()(\\1\\1)+", "", REG_EXTENDED, 3, { { 0, 0 }, { 0, 0 }, { 0, 0 } } },
++  { "()\\1++", "ab", REG_EXTENDED, 2, { { 0, 0 }, { 0, 0 } } },
++  { "(a*)(\\1\\1)+", "b", REG_EXTENDED, 3,
++    { { 0, 0 }, { 0, 0 }, { 0, 0 } } },
++  { "\\(\\)\\(\\1\\1\\)*x", "x", 0, 2, { { 0, 1 }, { 0, 0 } } },
+   { "^([^,]*),\\1,\\1$", "a,a,a", REG_EXTENDED, 2, { { 0, 5 }, { 0, 1 } } },
+   { "^([^,]*),\\1,\\1$", "ab,ab,ab", REG_EXTENDED, 2, { { 0, 8 }, { 0, 2 } } },
+   { "^([^,]*),\\1,\\1,\\1$", "abc,abc,abc,abc", REG_EXTENDED, 2,
+-- 
+2.50.1 (Apple Git-155)
+

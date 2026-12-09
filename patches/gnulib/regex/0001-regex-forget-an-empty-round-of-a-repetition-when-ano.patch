@@ -1,0 +1,321 @@
+From 365035ca403890b59eaf5cedb57d84c46ef3585e Mon Sep 17 00:00:00 2001
+From: jasisz <jasisz@gmail.com>
+Date: Wed, 9 Dec 2026 07:11:22 +0100
+Subject: [PATCH] regex: forget an empty round of a repetition when another
+ round follows
+
+When a round of a repetition matched the empty string and the
+repetition went on, the groups inside that round kept the registers
+of the empty round: '((x*)|a)*' on "a" gave \1 = [0,1) and \2 =
+[0,0).  The match is one round, 'a', in which \2 takes no part; a
+first round that matches nothing is not part of it, since a
+repetition ends with the round that matches the empty string, if
+it has one.  Likewise '((c?)*|a*){1,2}' on "a" gave \2 = [0,0).
+
+The walk of set_regs takes the first way through the pruned states,
+and that can be a way with such a round.  update_regs already drops
+an empty round that comes after a round with text: when an optional
+group closes on the empty string and has matched before, it puts
+back the registers of before.  This is the other order.  When a
+group opens for a round right after a round in which it matched the
+empty string, unset the registers of the groups inside it that are
+empty and at that place: those are what the empty round has set.
+A register that holds text is from a round before it, and stays.
+The group itself is set anew by the round that begins.
+
+That is the case when the group's last match is empty and at the
+current string index, and either
+
+- the walk has been at this node before without taking input since:
+  it has gone round a repetition, as in '((x*)|a)*'; or
+
+- the node belongs to a copy of the group that comes right after
+  another copy and need not take place: the second copy of
+  '(...){1,2}', the copy under the star of '(...)+'.  A new flag,
+  opt_round, marks these.  (opt_subexp will not do: it marks the
+  first optional copy, which in '(...){0,2}' follows no round.)
+
+When the round that opens is one that the repetition needs, nothing
+is forgotten: in '((x*)|b){2}' on "b" both rounds must take place,
+and \2 = [0,0) stays.  Rounds are not counted beyond that: in
+'((x*)|a){2,3}' on "a", walked as two empty rounds and 'a', \2 is
+unset as well, although one of the empty rounds was needed.  In
+every case the register that is unset is an empty one that the
+round after it, the last one of the group, took no part in.
+
+The groups inside a group are those with the next numbers; their
+count is kept in eight spare bits of the token, and a group with
+255 groups or more inside it is left as it was.
+
+This is not glibc bug 52: a register that holds text is kept when
+its group takes no part in a later round, as in '(a(b)*)*' on "aba".
+
+With a fail stack, that is when the pattern has a back-reference,
+the registers also decide which ways the walk can take, and what
+that walk reports depends on what it keeps; it is left as it is.
+
+* lib/regex_internal.h (RE_INNER_SUBEXPS_MAX): New macro.
+(re_token_t): New members opt_round, inner_subexps.
+* lib/regcomp.c (parse_sub_exp): Set inner_subexps.
+(parse_dup_op): Set opt_round in an optional copy that follows
+another copy.
+(lower_subexp): Copy opt_round and inner_subexps to the node that
+opens the subexpression.
+* lib/regexec.c (opens_after_empty_round, forget_inner_subexps):
+New functions.
+(set_regs): Use them, without a fail stack.
+* tests/test-regex.c (tests): Add cases.
+(bug_regex11): Take { -2, -2 } for a register that must be unset.
+---
+ ChangeLog            | 16 ++++++++++++
+ lib/regcomp.c        | 12 +++++++++
+ lib/regex_internal.h | 10 ++++++++
+ lib/regexec.c        | 61 ++++++++++++++++++++++++++++++++++++++++++++
+ tests/test-regex.c   | 41 ++++++++++++++++++++++-------
+ 5 files changed, 131 insertions(+), 9 deletions(-)
+
+diff --git a/ChangeLog b/ChangeLog
+index 3cc8b2d94d..04eb1b2d74 100644
+--- a/ChangeLog
++++ b/ChangeLog
+@@ -1,3 +1,19 @@
++2026-12-09  jasisz  <jasisz@gmail.com>
++
++	regex: forget an empty round of a repetition when another round follows
++	* lib/regex_internal.h (RE_INNER_SUBEXPS_MAX): New macro.
++	(re_token_t): New members opt_round, inner_subexps.
++	* lib/regcomp.c (parse_sub_exp): Set inner_subexps.
++	(parse_dup_op): Set opt_round in an optional copy that follows
++	another copy.
++	(lower_subexp): Copy opt_round and inner_subexps to the node that
++	opens the subexpression.
++	* lib/regexec.c (opens_after_empty_round, forget_inner_subexps):
++	New functions.
++	(set_regs): Use them, without a fail stack.
++	* tests/test-regex.c (tests): Add cases.
++	(bug_regex11): Take { -2, -2 } for a register that must be unset.
++
+ 2026-12-07  Paul Eggert  <eggert@cs.ucla.edu>
+ 
+ 	quotearg: beware xalloc_die recursion
+diff --git a/lib/regcomp.c b/lib/regcomp.c
+index 59a5e4ead9..10fbfc3f4e 100644
+--- a/lib/regcomp.c
++++ b/lib/regcomp.c
+@@ -1365,6 +1365,8 @@ lower_subexp (reg_errcode_t *err, regex_t *preg, bin_tree_t *node)
+ 
+   op->token.opr.idx = cls->token.opr.idx = node->token.opr.idx;
+   op->token.opt_subexp = cls->token.opt_subexp = node->token.opt_subexp;
++  op->token.opt_round = node->token.opt_round;
++  op->token.inner_subexps = node->token.inner_subexps;
+   return tree;
+ }
+ 
+@@ -2510,6 +2512,9 @@ parse_sub_exp (re_string_t *regexp, regex_t *preg, re_token_t *token,
+       return NULL;
+     }
+   tree->token.opr.idx = cur_nsub;
++  /* The subexpressions parsed since are the ones inside this one.  */
++  tree->token.inner_subexps = MIN (preg->re_nsub - 1 - cur_nsub,
++				   RE_INNER_SUBEXPS_MAX);
+   return tree;
+ }
+ 
+@@ -2615,6 +2620,9 @@ parse_dup_op (bin_tree_t *elem, re_string_t *regexp, re_dfa_t *dfa,
+       elem = duplicate_tree (elem, dfa);
+       if (__glibc_unlikely (elem == NULL))
+         goto parse_dup_op_espace;
++      /* This copy comes after a round that must take place.  */
++      if (elem->token.type == SUBEXP)
++	elem->token.opt_round = 1;
+       old_tree = tree;
+     }
+   else
+@@ -2641,6 +2649,10 @@ parse_dup_op (bin_tree_t *elem, re_string_t *regexp, re_dfa_t *dfa,
+ 	tree = create_tree (dfa, tree, elem, CONCAT);
+ 	if (__glibc_unlikely (elem == NULL || tree == NULL))
+ 	  goto parse_dup_op_espace;
++	/* This copy comes after another optional one.  (duplicate_tree
++	   keeps opt_round, unlike opt_subexp.)  */
++	if (elem->token.type == SUBEXP)
++	  elem->token.opt_round = 1;
+ 
+ 	tree = create_tree (dfa, tree, NULL, OP_ALT);
+ 	if (__glibc_unlikely (tree == NULL))
+diff --git a/lib/regex_internal.h b/lib/regex_internal.h
+index cc421e6320..2f1bc9beb3 100644
+--- a/lib/regex_internal.h
++++ b/lib/regex_internal.h
+@@ -349,6 +349,8 @@ typedef struct
+   Idx nchar_classes;
+ } re_charset_t;
+ 
++#define RE_INNER_SUBEXPS_MAX 255
++
+ typedef struct
+ {
+   union
+@@ -367,6 +369,14 @@ typedef struct
+   unsigned int constraint : 10;	/* context constraint */
+   unsigned int duplicated : 1;
+   unsigned int opt_subexp : 1;
++  /* For a subexpression: it is a round of a repetition that need not
++     take place and that comes right after another round, as the
++     second (a) of (a){1,2} and the (a) of the star in (a)+, which is
++     (a)(a)*.  */
++  unsigned int opt_round : 1;
++  /* For a subexpression: the number of subexpressions inside it, or
++     RE_INNER_SUBEXPS_MAX if there are that many or more.  */
++  unsigned int inner_subexps : 8;
+   unsigned int accept_mb : 1;
+   /* These 2 bits can be moved into the union if needed (e.g. if running out
+      of bits; move opr.c to opr.c.c and move the flags to opr.c.flags).  */
+diff --git a/lib/regexec.c b/lib/regexec.c
+index def8202d14..8f665dcfa5 100644
+--- a/lib/regexec.c
++++ b/lib/regexec.c
+@@ -54,6 +54,12 @@ static Idx check_matching (re_match_context_t *mctx, bool fl_longest_match,
+ 			   Idx *p_match_first);
+ static Idx check_halt_state_context (const re_match_context_t *mctx,
+ 				     const re_dfastate_t *state, Idx idx);
++static bool opens_after_empty_round (const re_dfa_t *dfa,
++				     const regmatch_t *pmatch, Idx cur_node,
++				     Idx cur_idx, Idx nmatch,
++				     const re_node_set *eps_via_nodes);
++static void forget_inner_subexps (const re_dfa_t *dfa, regmatch_t *pmatch,
++				  Idx open_node, Idx nmatch);
+ static void update_regs (const re_dfa_t *dfa, regmatch_t *pmatch,
+ 			 regmatch_t *prev_idx_match, Idx cur_node,
+ 			 Idx cur_idx, Idx nmatch);
+@@ -1484,6 +1490,16 @@ set_regs (const regex_t *preg, const re_match_context_t *mctx, size_t nmatch,
+ 
+   for (idx = pmatch[0].rm_so; idx <= pmatch[0].rm_eo ;)
+     {
++      /* A repetition matches as if it had ended with its round that
++	 matched the empty string, or had not had that round.  If it
++	 goes on after such a round all the same, as (a*)* does on "a"
++	 when its first round takes nothing, the registers set in that
++	 round must not last.  With a fail stack the registers also
++	 decide which ways the walk can take: leave that walk alone.  */
++      if (fs == NULL
++	  && opens_after_empty_round (dfa, pmatch, cur_node, idx, nmatch,
++				      &eps_via_nodes))
++	forget_inner_subexps (dfa, pmatch, cur_node, nmatch);
+       update_regs (dfa, pmatch, prev_idx_match, cur_node, idx, nmatch);
+ 
+       if ((idx == pmatch[0].rm_eo && cur_node == mctx->last_node)
+@@ -1555,6 +1571,51 @@ free_fail_stack_return (struct re_fail_stack_t *fs)
+   return REG_NOERROR;
+ }
+ 
++/* Return true if the walk of set_regs, at CUR_NODE and string index
++   CUR_IDX, is opening a subexpression for a round of a repetition
++   right after a round of it that matched the empty string here: the
++   subexpression's last match is empty and at CUR_IDX, and either
++   CUR_NODE is a copy that follows another copy of the subexpression
++   (opt_round), or the walk has been at CUR_NODE before without taking
++   input since, which it can only have done by going round a
++   repetition.  */
++
++static bool
++opens_after_empty_round (const re_dfa_t *dfa, const regmatch_t *pmatch,
++			 Idx cur_node, Idx cur_idx, Idx nmatch,
++			 const re_node_set *eps_via_nodes)
++{
++  if (dfa->nodes[cur_node].type != OP_OPEN_SUBEXP)
++    return false;
++  Idx reg_num = dfa->nodes[cur_node].opr.idx + 1;
++  return (reg_num < nmatch
++	  && pmatch[reg_num].rm_so == cur_idx
++	  && pmatch[reg_num].rm_eo == cur_idx
++	  && (dfa->nodes[cur_node].opt_round
++	      || re_node_set_contains (eps_via_nodes, cur_node)));
++}
++
++/* OPEN_NODE opens a subexpression whose last match, in PMATCH, is
++   empty.  Unset the registers of the subexpressions inside it that
++   are empty and at the same place: the ones that a round that matched
++   the empty string there has set.  A register that holds text is from
++   a round before that one, and stays.  The subexpressions inside have
++   the numbers that follow; if there are too many to have been
++   counted, leave them.  */
++
++static void
++forget_inner_subexps (const re_dfa_t *dfa, regmatch_t *pmatch, Idx open_node,
++		      Idx nmatch)
++{
++  Idx reg_num = dfa->nodes[open_node].opr.idx + 1;
++  Idx n = dfa->nodes[open_node].inner_subexps;
++  regoff_t at = pmatch[reg_num].rm_so;
++  if (n < RE_INNER_SUBEXPS_MAX)
++    for (Idx i = reg_num + 1; i <= reg_num + n && i < nmatch; i++)
++      if (pmatch[i].rm_so == at && pmatch[i].rm_eo == at)
++	pmatch[i].rm_so = pmatch[i].rm_eo = -1;
++}
++
+ static void
+ update_regs (const re_dfa_t *dfa, regmatch_t *pmatch,
+ 	     regmatch_t *prev_idx_match, Idx cur_node, Idx cur_idx, Idx nmatch)
+diff --git a/tests/test-regex.c b/tests/test-regex.c
+index b0a22b54f4..f178121ab8 100644
+--- a/tests/test-regex.c
++++ b/tests/test-regex.c
+@@ -62,6 +62,23 @@ static struct
+   { "^\\(a*\\)\\1\\{9\\}\\(a\\{0,9\\}\\)\\([0-9]*;.*[^a]\\2\\([0-9]\\)\\)",
+     "a1;;0a1aa2aaa3aaaa4aaaaa5aaaaaa6aaaaaaa7aaaaaaaa8aaaaaaaaa9aa2aa1a0", 0,
+     5, { { 0, 67 }, { 0, 0 }, { 0, 1 }, { 1, 67 }, { 66, 67 } } },
++  /* A round of a repetition matches the empty string and another round
++     follows: the groups set in the empty round kept their registers,
++     though the match is that of the pattern without that round.
++     { -2, -2 }: the register must be unset.  */
++  { "((x*)|a)*", "a", REG_EXTENDED, 3, { { 0, 1 }, { 0, 1 }, { -2, -2 } } },
++  { "((x*)|a.*)+", "ab", REG_EXTENDED, 3,
++    { { 0, 2 }, { 0, 2 }, { -2, -2 } } },
++  { "((c?)*|a*){1,2}", "a", REG_EXTENDED, 3,
++    { { 0, 1 }, { 0, 1 }, { -2, -2 } } },
++  { "((x*)y*|b){0,2}", "b", REG_EXTENDED, 3,
++    { { 0, 1 }, { 0, 1 }, { -2, -2 } } },
++  { "\\(\\(x*\\)\\|a\\)*", "a", 0, 3,
++    { { 0, 1 }, { 0, 1 }, { -2, -2 } } },
++  /* A round that the repetition needs stays, empty or not.  */
++  { "((x*)|b){2}", "b", REG_EXTENDED, 3, { { 0, 1 }, { 0, 1 }, { 0, 0 } } },
++  { "((x*)|b)?{2}", "b", REG_EXTENDED, 3, { { 0, 1 }, { 0, 1 }, { 0, 0 } } },
++  { "(x*|(b)|a)*", "ba", REG_EXTENDED, 3, { { 0, 2 }, { 1, 2 }, { 0, 1 } } },
+   /* Test for BRE expression anchoring.  POSIX says just that this may match;
+      in glibc regex it always matched, so avoid changing it.  */
+   { "\\(^\\|foo\\)bar", "bar", 0, 2, { { 0, 3 }, { -1, -1 } } },
+@@ -135,16 +152,22 @@ bug_regex11 (void)
+         }
+ 
+       for (int n = 0; n < tests[i].nmatch; ++n)
+-        if (rm[n].rm_so != tests[i].rm[n].rm_so
+-              || rm[n].rm_eo != tests[i].rm[n].rm_eo)
+-          {
+-            if (tests[i].rm[n].rm_so == -1 && tests[i].rm[n].rm_eo == -1)
++        {
++          /* { -1, -1 } ends the comparison; { -2, -2 } stands for a
++             register that must be unset.  */
++          bool unset = tests[i].rm[n].rm_so == -2;
++          regoff_t so = unset ? -1 : tests[i].rm[n].rm_so;
++          regoff_t eo = unset ? -1 : tests[i].rm[n].rm_eo;
++          if (rm[n].rm_so != so || rm[n].rm_eo != eo)
++            {
++              if (!unset && so == -1 && eo == -1)
++                break;
++              report_error ("%s: regexec %zd match failure rm[%d] %d..%d",
++                            tests[i].pattern, i, n,
++                            (int) rm[n].rm_so, (int) rm[n].rm_eo);
+               break;
+-            report_error ("%s: regexec %zd match failure rm[%d] %d..%d",
+-                          tests[i].pattern, i, n,
+-                          (int) rm[n].rm_so, (int) rm[n].rm_eo);
+-            break;
+-          }
++            }
++        }
+ 
+       regfree (&re);
+     }
+-- 
+2.50.1 (Apple Git-155)
+

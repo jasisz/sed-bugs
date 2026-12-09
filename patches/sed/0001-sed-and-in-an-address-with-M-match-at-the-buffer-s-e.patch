@@ -1,0 +1,196 @@
+From 3b0c4cd4f4fd0c295428017fa90d75c34363bf6e Mon Sep 17 00:00:00 2001
+From: jasisz <jasisz@gmail.com>
+Date: Tue, 8 Dec 2026 21:39:20 +0100
+Subject: [PATCH 1/5] sed: \` and \' in an address with M match at the buffer's
+ ends only
+
+With the M modifier an address whose regex has no back-reference is
+decided by the DFA alone, and dfa.c takes \` for ^ and \' for $.
+So an address matched them at each line of the pattern space, while
+the 's' command, which needs the registers and so asks regex, did not:
+
+  $ printf 'a\nb\n' | sed -n 'N;/\`b/Mp'
+  a
+  b
+  $ printf 'a\nb\n' | sed -n 'N;s/\`b/X/Mp'
+  $
+
+* sed/sed.h (struct regex): New member bufanchor.
+* sed/regexp.c (compile_regex_1): Set it for a regex that may contain
+\` or \'.
+(match_regex): When it is set and the buffer holds a delimiter, do not
+take the DFA's match for the answer, but go on to re_search.
+* testsuite/buffer-anchors.sh: New test.
+* testsuite/local.mk (T): Add it.
+* NEWS (Bug fixes): Mention it.
+---
+ NEWS                        |  7 ++++
+ sed/regexp.c                | 16 +++++++-
+ sed/sed.h                   |  1 +
+ testsuite/buffer-anchors.sh | 77 +++++++++++++++++++++++++++++++++++++
+ testsuite/local.mk          |  1 +
+ 5 files changed, 101 insertions(+), 1 deletion(-)
+ create mode 100755 testsuite/buffer-anchors.sh
+
+diff --git a/NEWS b/NEWS
+index b5c768e..e2bffff 100644
+--- a/NEWS
++++ b/NEWS
+@@ -38,6 +38,13 @@ GNU sed NEWS                                    -*- outline -*-
+   expression '.' cannot match an invalid multibyte sequence.
+   [bug introduced in sed 4.2]
+ 
++  In an address with the M modifier, '\`' and "\'" now match only at
++  the beginning and the end of the pattern space, as documented and as
++  they do in the 's' command.  Formerly they were taken for '^' and
++  '$', so this printed both lines:
++    $ printf 'a\nb\n' | sed -n 'N;/\`b/Mp'
++  [bug introduced in sed 4.3]
++
+ 
+ * Noteworthy changes in release 4.10 (2026-04-21) [stable]
+ 
+diff --git a/sed/regexp.c b/sed/regexp.c
+index 9280ffd..fbb02e2 100644
+--- a/sed/regexp.c
++++ b/sed/regexp.c
+@@ -118,6 +118,16 @@ compile_regex_1 (struct regex *new_regex, int needed_sub)
+   dfasyntax (new_regex->dfa, &localeinfo, syntax, dfaopts);
+   dfacomp (new_regex->re, new_regex->sz, new_regex->dfa, 1);
+ 
++  /* The DFA takes \` for ^ and \' for $, which is wrong once the buffer
++     holds several lines and REG_NEWLINE is set.  Note a regex that may
++     contain one of them: any '`' or '\'' after a backslash counts, as
++     wrongly noting one costs only speed.  */
++  new_regex->bufanchor = false;
++  for (idx_t i = 1; i < new_regex->sz; i++)
++    if ((new_regex->re[i] == '`' || new_regex->re[i] == '\'')
++        && new_regex->re[i - 1] == '\\')
++      new_regex->bufanchor = true;
++
+   /* The patterns which consist of only ^ or $ often appear in
+      substitution, but regex and dfa are not good at them, as regex does
+      not build fastmap, and as all in buffer must be scanned for $.  So
+@@ -276,7 +286,11 @@ match_regex (struct regex *regex, char *buf, idx_t buflen,
+           if (!dfaexec (regex->dfa, buf, buf + buflen, true, NULL, &backref))
+             return 0;
+ 
+-          if (!regsize && (regex->flags & REG_NEWLINE) && !backref)
++          /* With REG_NEWLINE the DFA and the regex agree, except that
++             the DFA matches \` and \' at each line of the buffer.  */
++          if (!regsize && (regex->flags & REG_NEWLINE) && !backref
++              && !(regex->bufanchor
++                   && memchr (buf, buffer_delimiter, buflen)))
+             return 1;
+         }
+     }
+diff --git a/sed/sed.h b/sed/sed.h
+index a520955..5a3081f 100644
+--- a/sed/sed.h
++++ b/sed/sed.h
+@@ -63,6 +63,7 @@ struct regex {
+   struct dfa *dfa;
+   bool begline;
+   bool endline;
++  bool bufanchor;	/* may contain \` or \' */
+   char re[FLEXIBLE_ARRAY_MEMBER];
+ };
+ 
+diff --git a/testsuite/buffer-anchors.sh b/testsuite/buffer-anchors.sh
+new file mode 100755
+index 0000000..6672956
+--- /dev/null
++++ b/testsuite/buffer-anchors.sh
+@@ -0,0 +1,77 @@
++#!/bin/sh
++# Test \` and \' with the M modifier: they match only at the two ends of
++# the pattern space, where ^ and $ match at each of its lines.
++# From sed 4.3 to 4.10 an address took them for ^ and $.
++
++# Copyright (C) 2026 Free Software Foundation, Inc.
++
++# This program is free software: you can redistribute it and/or modify
++# it under the terms of the GNU General Public License as published by
++# the Free Software Foundation, either version 3 of the License, or
++# (at your option) any later version.
++
++# This program is distributed in the hope that it will be useful,
++# but WITHOUT ANY WARRANTY; without even the implied warranty of
++# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++# GNU General Public License for more details.
++
++# You should have received a copy of the GNU General Public License
++# along with this program.  If not, see <https://www.gnu.org/licenses/>.
++. "${srcdir=.}/testsuite/init.sh"; path_prepend_ ./sed
++print_ver_ sed
++
++# Usage: check EXPECTED INPUT SED-ARG...
++# EXPECTED and INPUT are printf formats.
++check ()
++{
++  printf "$1" > exp || framework_failure_
++  printf "$2" > in || framework_failure_
++  shift 2
++  sed "$@" in > out 2> err || fail=1
++  compare exp out || { echo "failed: sed $*" >&2; fail=1; }
++  compare /dev/null err || fail=1
++}
++
++# Addresses.
++check ''         'a\nb\n'      -n 'N;/\`b/Mp'
++check ''         'a\nb\n'      -n "N;/a\\'/Mp"
++check ''         'a\nb\nc\n'   -n 'N;N;/\`b/Mp'
++check ''         'a\nb\nc\n'   -n "N;N;/b\\'/Mp"
++check ''         'a\nb\n'      -n -E 'N;/\`(x|b)/Mp'
++check ''         'a\nB\n'      -n 'N;/\`b/MIp'
++check 'a\nb\n'   'a\nb\n'      -n 'N;/\`b/M!p'
++check 'a\nb\n'   'a\nb\n'      -n 'N;/\`a/Mp'
++check 'a\nb\n'   'a\nb\n'      -n "N;/b\\'/Mp"
++check 'a\nb\n'   'a\nb\n'      -n 'N;/\`a$/Mp'
++check 'a\nb\n'   'a\nb\n'      -n "N;/^b\\'/Mp"
++check 'a\nb\n'   'a\nb\n'      -n 'N;/\`b\|^b/Mp'
++check 'a\nb\n'   'a\nb\n'      -n 'N;/^b/Mp'
++check 'a\nb\n'   'a\nb\n'      -n 'N;/a$/Mp'
++check 'b\n'      'a\nb\n'      -n '/\`b/Mp'
++check 'a\n'      'a\nb\n'      -n "/a\\'/Mp"
++check 'a\n`b\n'  'a\n`b\n'     -n 'N;/^[\`]b/Mp'
++check 'a\n\\`b\n' 'a\n\\`b\n'  -n 'N;/^\\`b/Mp'
++
++# The backslash written as an escape.
++check ''         'a\nb\n'      -n 'N;/\x5c\x60b/Mp'
++check ''         'a\nb\n'      -n 'N;/\o134`b/Mp'
++check 'a\nb\n'   'a\nb\n'      -n 'N;/\x5c\x60a/Mp'
++
++# The 's' command.
++check 'a\nb\n'   'a\nb\n'      'N;s/\`b/X/M'
++check 'a\nb\n'   'a\nb\n'      "N;s/a\\'/X/M"
++check 'X\nb\n'   'a\nb\n'      'N;s/\`a/X/M'
++check 'a\nX\n'   'a\nb\n'      "N;s/b\\'/X/M"
++check 'Xa\nb\n'  'a\nb\n'      'N;s/\`/X/Mg'
++check 'a\nbX\n'  'a\nb\n'      "N;s/\\'/X/Mg"
++check 'Xa\nXb\n' 'a\nb\n'      'N;s/^/X/Mg'
++check 'aX\nbX\n' 'a\nb\n'      'N;s/$/X/Mg'
++check 'X\nX\n'   'a\na\n'      'N;s/^a/X/Mg'
++check 'X\na\n'   'a\na\n'      'N;s/\`a/X/Mg'
++check 'a\nX\n'   'a\na\n'      "N;s/a\\'/X/Mg"
++
++# An address and the empty regex that repeats it.
++check ''         'a\nb\n'      -n 'N;/\`b/Ms//X/p'
++check 'X\nb\n'   'a\nb\n'      -n 'N;/\`a/Ms//X/p'
++
++Exit $fail
+diff --git a/testsuite/local.mk b/testsuite/local.mk
+index 1804df4..3de3f61 100644
+--- a/testsuite/local.mk
++++ b/testsuite/local.mk
+@@ -47,6 +47,7 @@ T =					\
+   testsuite/bre-star-star.sh		\
+   testsuite/debug-label.sh		\
+   testsuite/bug80573.sh			\
++  testsuite/buffer-anchors.sh		\
+   testsuite/bug32082.sh			\
+   testsuite/bug32271-1.sh		\
+   testsuite/bug32271-2.sh		\
+-- 
+2.50.1 (Apple Git-155)
+

@@ -1,0 +1,352 @@
+From a81b610cc5a093b43e2d087b984559a4fc8cf684 Mon Sep 17 00:00:00 2001
+From: jasisz <jasisz@gmail.com>
+Date: Wed, 9 Dec 2026 01:24:49 +0100
+Subject: [PATCH] regex: end the walk that sets the registers
+
+regexec did not return for a pattern such as '((a*|b)*)*' on "b"
+when registers were asked for (nmatch > 1); with REG_NOSUB or
+nmatch <= 1 it returned at once.  Reported by Chengsong Tan in
+<https://lists.gnu.org/r/bug-gnulib/2026-12/msg00023.html>
+for '(a*|b|a*)*'.
+
+Without back-references set_regs walks the pruned states without a
+fail stack.  At a node with two epsilon transitions it takes the
+first, unless the first leads to a node it has already passed at
+this string index: then it takes the second.  That is how it leaves
+a repetition whose body has matched the empty string.  But it never
+comes back to try what it left behind.  In '((a*|b)*)*' on "b" it
+enters both repetitions, takes 'a*' in the alternation, which
+matches nothing, and is back at the inner repetition; the way into
+the body has been passed, so it leaves the inner repetition; the
+outer one cannot be left yet, since 'b' has not been matched, so the
+walk enters it again, and at the inner repetition it makes the same
+choice, for ever.  It does not reach the alternation again, where
+the same rule would have chosen 'b'.
+
+At one string index the walk's next step depends only on the node
+and on the set of nodes passed, and that set only grows.  So once
+the walk has been at more nodes in a row than the set has, without
+adding one, it has been at one of them twice with the same set and
+will not end; a walk that ends never gets that far.  Count that in
+the branch of proceed_next_node that is taken only for a node
+already in the set.  When it happens, start again with a walk that
+searches, at each string index, the pruned state for a way through
+the epsilon transitions to a node that takes input or ends the
+match: depth-first, in the order of the transitions, taking each
+transition at most once.  That always ends, and it finds a way if
+there is one.
+
+Nothing changes for a walk that ends, nor for the walk with a fail
+stack (back-references).  The registers of the new walk are set by
+update_regs, as before.
+
+* lib/regex_internal.h (struct re_eps_revisits): New type.
+* lib/regexec.c (eps_walk_circles): New function.
+(proceed_next_node): New argument REVISITS.  Without a fail
+stack, return -3 when eps_walk_circles says that the walk does
+not end.
+(search_eps_way, set_regs_by_search): New functions.
+(set_regs): Call set_regs_by_search when proceed_next_node
+returns -3.
+* tests/test-regex.c (tests): Add cases.
+---
+ ChangeLog            |  13 ++++
+ lib/regex_internal.h |  10 +++
+ lib/regexec.c        | 165 ++++++++++++++++++++++++++++++++++++++++++-
+ tests/test-regex.c   |  12 ++++
+ 4 files changed, 197 insertions(+), 3 deletions(-)
+
+diff --git a/ChangeLog b/ChangeLog
+index 3cc8b2d94d..06383bef68 100644
+--- a/ChangeLog
++++ b/ChangeLog
+@@ -1,3 +1,16 @@
++2026-12-09  jasisz  <jasisz@gmail.com>
++
++	regex: end the walk that sets the registers
++	* lib/regex_internal.h (struct re_eps_revisits): New type.
++	* lib/regexec.c (eps_walk_circles): New function.
++	(proceed_next_node): New argument REVISITS.  Without a fail
++	stack, return -3 when eps_walk_circles says that the walk does
++	not end.
++	(search_eps_way, set_regs_by_search): New functions.
++	(set_regs): Call set_regs_by_search when proceed_next_node
++	returns -3.
++	* tests/test-regex.c (tests): Add cases.
++
+ 2026-12-07  Paul Eggert  <eggert@cs.ucla.edu>
+ 
+ 	quotearg: beware xalloc_die recursion
+diff --git a/lib/regex_internal.h b/lib/regex_internal.h
+index cc421e6320..9acea2a3e5 100644
+--- a/lib/regex_internal.h
++++ b/lib/regex_internal.h
+@@ -641,6 +641,16 @@ struct re_fail_stack_t
+   struct re_fail_stack_ent_t *stack;
+ };
+ 
++/* For set_regs without a fail stack: there have been COUNT visits in a
++   row to nodes that were already among the NELEM epsilon nodes passed
++   at string index IDX.  */
++struct re_eps_revisits
++{
++  Idx idx;
++  Idx nelem;
++  Idx count;
++};
++
+ struct re_dfa_t
+ {
+   re_token_t *nodes;
+diff --git a/lib/regexec.c b/lib/regexec.c
+index def8202d14..e0c2383a9a 100644
+--- a/lib/regexec.c
++++ b/lib/regexec.c
+@@ -65,6 +65,9 @@ static reg_errcode_t set_regs (const regex_t *preg,
+ 			       const re_match_context_t *mctx,
+ 			       size_t nmatch, regmatch_t *pmatch,
+ 			       bool fl_backtrack);
++static reg_errcode_t set_regs_by_search (const re_match_context_t *mctx,
++					 size_t nmatch, regmatch_t *pmatch,
++					 regmatch_t *prev_idx_match);
+ static reg_errcode_t free_fail_stack_return (struct re_fail_stack_t *fs);
+ 
+ static int sift_states_iter_mb (const re_match_context_t *mctx,
+@@ -1275,16 +1278,42 @@ check_halt_state_context (const re_match_context_t *mctx,
+   return 0;
+ }
+ 
++/* The walk of set_regs without a fail stack is, at string index IDX,
++   at an epsilon node that is already among the NELEM epsilon nodes
++   it has passed there.  Return true if the walk is going round in a
++   circle.  Its next step depends only on the node, the index and
++   that set of nodes.  So if it has been at more nodes in a row than
++   the set has, without adding one or advancing in the string, then it
++   has been at one of them twice with the same set, and it would go
++   round for ever, as for "((a*|b)*)*" on "b".  REVISITS keeps the
++   count; the set has grown, or has been emptied, if its size or the
++   index has changed.  Not inline, to keep this out of the way of the
++   walks that do not come here.  */
++
++static bool __attribute_noinline__
++eps_walk_circles (struct re_eps_revisits *revisits, Idx idx, Idx nelem)
++{
++  if (revisits->idx != idx || revisits->nelem != nelem)
++    {
++      revisits->idx = idx;
++      revisits->nelem = nelem;
++      revisits->count = 0;
++    }
++  return nelem < ++revisits->count;
++}
++
+ /* Compute the next node to which "NFA" transit from NODE("NFA" is a NFA
+    corresponding to the DFA).
+    Return the destination node, and update EPS_VIA_NODES;
+-   return -1 on match failure, -2 on error.  */
++   return -1 on match failure, -2 on error, -3 if there is no fail
++   stack and the walk is going round in a circle of epsilon
++   transitions; REVISITS is for eps_walk_circles.  */
+ 
+ static Idx
+ proceed_next_node (const re_match_context_t *mctx, Idx nregs, regmatch_t *regs,
+ 		   regmatch_t *prevregs,
+ 		   Idx *pidx, Idx node, re_node_set *eps_via_nodes,
+-		   struct re_fail_stack_t *fs)
++		   struct re_fail_stack_t *fs, struct re_eps_revisits *revisits)
+ {
+   const re_dfa_t *const dfa = mctx->dfa;
+   if (IS_EPSILON_NODE (dfa->nodes[node].type))
+@@ -1298,6 +1327,9 @@ proceed_next_node (const re_match_context_t *mctx, Idx nregs, regmatch_t *regs,
+           if (__glibc_unlikely (! ok))
+             return -2;
+         }
++      else if (fs == NULL
++	       && eps_walk_circles (revisits, *pidx, eps_via_nodes->nelem))
++	return -3;
+ 
+       /* Pick a valid destination, or return -1 if none is found.  */
+       Idx dest_node = -1;
+@@ -1455,6 +1487,7 @@ set_regs (const regex_t *preg, const re_match_context_t *mctx, size_t nmatch,
+   re_node_set eps_via_nodes;
+   struct re_fail_stack_t *fs;
+   struct re_fail_stack_t fs_body = { 0, 2, NULL };
++  struct re_eps_revisits revisits = { -1, 0, 0 };
+   struct regmatch_list prev_match;
+   regmatch_list_init (&prev_match);
+ 
+@@ -1512,7 +1545,7 @@ set_regs (const regex_t *preg, const re_match_context_t *mctx, size_t nmatch,
+       /* Proceed to next node.  */
+       cur_node = proceed_next_node (mctx, nmatch, pmatch, prev_idx_match,
+ 				    &idx, cur_node,
+-				    &eps_via_nodes, fs);
++				    &eps_via_nodes, fs, &revisits);
+ 
+       if (__glibc_unlikely (cur_node < 0))
+ 	{
+@@ -1523,6 +1556,15 @@ set_regs (const regex_t *preg, const re_match_context_t *mctx, size_t nmatch,
+ 	      free_fail_stack_return (fs);
+ 	      return REG_ESPACE;
+ 	    }
++	  if (cur_node == -3)
++	    {
++	      /* The walk does not end.  Start again, the slower way.  */
++	      re_node_set_free (&eps_via_nodes);
++	      reg_errcode_t err = set_regs_by_search (mctx, nmatch, pmatch,
++						      prev_idx_match);
++	      regmatch_list_free (&prev_match);
++	      return err;
++	    }
+ 	  cur_node = pop_fail_stack (fs, &idx, nmatch, pmatch,
+ 				     prev_idx_match, &eps_via_nodes);
+ 	  if (cur_node < 0)
+@@ -1539,6 +1581,123 @@ set_regs (const regex_t *preg, const re_match_context_t *mctx, size_t nmatch,
+   return free_fail_stack_return (fs);
+ }
+ 
++/* The walk of set_regs is at the epsilon node NODE and string index
++   IDX.  Search depth-first the state at IDX for a way from NODE to a
++   node that is not an epsilon node: try the epsilon transitions of a
++   node in their order, each of them once.  The way may come to a node
++   again, as proceed_next_node does when the body of a repetition has
++   matched the empty string, but it does not take a transition twice.
++   The states have been pruned, so the node found accepts the input at
++   IDX or is the last node of the match.  Update the registers PMATCH
++   and PREV_IDX_MATCH for the nodes on the way after NODE and return
++   its last node; return -1 if there is no such way, -2 on allocation
++   failure.  */
++
++static Idx
++search_eps_way (const re_match_context_t *mctx, size_t nmatch,
++		regmatch_t *pmatch, regmatch_t *prev_idx_match, Idx idx,
++		Idx node)
++{
++  const re_dfa_t *dfa = mctx->dfa;
++  const re_node_set *cur_nodes = &mctx->state_log[idx]->nodes;
++  Idx dest_node = -1;
++
++  /* A node gets on the way once for each transition taken to it, so
++     the way is no longer than NODE and all the transitions.  */
++  Idx way_alloc = 1;
++  for (Idx i = 0; i < cur_nodes->nelem; i++)
++    way_alloc += dfa->edests[cur_nodes->elems[i]].nelem;
++  Idx *way = re_malloc (Idx, way_alloc + cur_nodes->nelem);
++  if (__glibc_unlikely (way == NULL))
++    return -2;
++  /* For each node of the state, how many of its transitions have been
++     taken.  */
++  Idx *ntaken = way + way_alloc;
++  memset (ntaken, 0, sizeof (Idx) * cur_nodes->nelem);
++
++  Idx len = 0;
++  if (re_node_set_contains (cur_nodes, node))
++    way[len++] = node;
++  while (0 < len && dest_node == -1)
++    {
++      Idx last = way[len - 1];
++      const re_node_set *edests = &dfa->edests[last];
++      Idx *taken = &ntaken[re_node_set_contains (cur_nodes, last) - 1];
++      if (*taken == edests->nelem)
++	len--;
++      else
++	{
++	  Idx candidate = edests->elems[(*taken)++];
++	  if (!re_node_set_contains (cur_nodes, candidate))
++	    continue;
++	  if (IS_EPSILON_NODE (dfa->nodes[candidate].type))
++	    way[len++] = candidate;
++	  else
++	    dest_node = candidate;
++	}
++    }
++
++  for (Idx i = 1; i < len; i++)
++    update_regs (dfa, pmatch, prev_idx_match, way[i], idx, nmatch);
++  re_free (way);
++  return dest_node;
++}
++
++/* Set the registers PMATCH as set_regs does, when its walk without a
++   fail stack does not end, as for "((a*|b)*)*" on "b": there the rule
++   of proceed_next_node for leaving a repetition whose body matched the
++   empty string leads back into that repetition.  Start again, and at
++   each string index search for the way through the epsilon transitions
++   instead.  This is slower, but it ends.
++   PREV_IDX_MATCH is work space for NMATCH registers.  */
++
++static reg_errcode_t
++__attribute_warn_unused_result__
++set_regs_by_search (const re_match_context_t *mctx, size_t nmatch,
++		    regmatch_t *pmatch, regmatch_t *prev_idx_match)
++{
++  const re_dfa_t *dfa = mctx->dfa;
++  Idx cur_node = dfa->init_node;
++
++  for (Idx reg_idx = 1; reg_idx < nmatch; ++reg_idx)
++    pmatch[reg_idx].rm_so = pmatch[reg_idx].rm_eo = -1;
++  memcpy (prev_idx_match, pmatch, sizeof (regmatch_t) * nmatch);
++
++  for (Idx idx = pmatch[0].rm_so; idx <= pmatch[0].rm_eo; )
++    {
++      update_regs (dfa, pmatch, prev_idx_match, cur_node, idx, nmatch);
++
++      if (IS_EPSILON_NODE (dfa->nodes[cur_node].type))
++	{
++	  cur_node = search_eps_way (mctx, nmatch, pmatch, prev_idx_match,
++				     idx, cur_node);
++	  if (__glibc_unlikely (cur_node < 0))
++	    return cur_node == -2 ? REG_ESPACE : REG_NOMATCH;
++	}
++      else if (idx == pmatch[0].rm_eo && cur_node == mctx->last_node)
++	break;
++      else
++	{
++	  /* CUR_NODE takes input, as in proceed_next_node.  It is not
++	     a back-reference: with one in the pattern, set_regs has a
++	     fail stack whenever its walk can branch.  */
++	  Idx naccepted = 0;
++	  if (dfa->nodes[cur_node].accept_mb)
++	    naccepted = check_node_accept_bytes (dfa, cur_node, &mctx->input,
++						 idx);
++	  if (naccepted == 0)
++	    {
++	      if (!check_node_accept (mctx, dfa->nodes + cur_node, idx))
++		return REG_NOMATCH;
++	      naccepted = 1;
++	    }
++	  idx += naccepted;
++	  cur_node = dfa->nexts[cur_node];
++	}
++    }
++  return REG_NOERROR;
++}
++
+ static reg_errcode_t
+ free_fail_stack_return (struct re_fail_stack_t *fs)
+ {
+diff --git a/tests/test-regex.c b/tests/test-regex.c
+index b0a22b54f4..ec33c789aa 100644
+--- a/tests/test-regex.c
++++ b/tests/test-regex.c
+@@ -108,6 +108,18 @@ static struct
+   { "^a*+(.)", "ab", REG_EXTENDED, 2, { { 0, 2 }, { 1, 2 } } },
+   /* Test for ** match.  */
+   { "^(a*)*(.)", "ab", REG_EXTENDED, 3, { { 0, 2 }, { 0, 1 }, { 1, 2 } } },
++  /* A repetition of a repetition whose body has an alternative that
++     can match the empty string: setting the registers did not end.  */
++  { "((a*|b)*)*", "b", REG_EXTENDED, 3, { { 0, 1 }, { 0, 1 }, { 0, 1 } } },
++  { "((a*|b)*)*", "ab", REG_EXTENDED, 3, { { 0, 2 }, { 0, 2 }, { 1, 2 } } },
++  { "((a*|b)*)*c", "bc", REG_EXTENDED, 3, { { 0, 2 }, { 0, 1 }, { 0, 1 } } },
++  { "(a*|b)**", "b", REG_EXTENDED, 2, { { 0, 1 }, { 0, 1 } } },
++  { "(a*|b|a*)*", "b", REG_EXTENDED, 2, { { 0, 1 }, { 0, 1 } } },
++  { "\\(\\(a*\\|b\\)*\\)*", "b", 0, 3, { { 0, 1 }, { 0, 1 }, { 0, 1 } } },
++  { "x((a*|b)*)*(c*)", "xbbcc", REG_EXTENDED, 4,
++    { { 0, 5 }, { 1, 3 }, { 2, 3 }, { 3, 5 } } },
++  { "a*|((a*c?|b|c*b*[^ ]*)*){0,}a", "_a", REG_EXTENDED, 3,
++    { { 0, 2 }, { 0, 1 }, { 0, 1 } } },
+ };
+ 
+ static void
+-- 
+2.50.1 (Apple Git-155)
+

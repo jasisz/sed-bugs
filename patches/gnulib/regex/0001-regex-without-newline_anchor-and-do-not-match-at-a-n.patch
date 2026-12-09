@@ -1,0 +1,260 @@
+From c0e1140ee42157c353014cfece9fc11bf5b6573f Mon Sep 17 00:00:00 2001
+From: jasisz <jasisz@gmail.com>
+Date: Wed, 9 Dec 2026 00:10:31 +0100
+Subject: [PATCH] regex: without newline_anchor, ^ and $ do not match at a
+ newline
+
+Without REG_NEWLINE (newline_anchor unset) '^' and '$' match only
+at the ends of the string, and re_string_context_at and the code
+that checks a match's ends follow that.  The transition tables did
+not: group_nodes_into_DFAstates let a node that carries the
+constraint of a preceding '$' accept a newline, and build_trtable
+sent a newline to the state for a newline context, where a node
+that carries the constraint of a preceding '^' survives.  So an
+anchor in the middle of a pattern held next to a newline that the
+pattern itself matched:
+
+  regcomp "a$\n", REG_EXTENDED:  "a\nb" matched at [0,2)
+  regcomp "a$.",  REG_EXTENDED:  "a\nb" matched at [0,2)
+  regcomp "\n^b", REG_EXTENDED:  "a\nb" matched at [1,3)
+
+although "a$" and "^b" alone do not match there; none should.
+In GNU sed: printf 'a\nb\n' | sed -E 'N;s/a$./X/' printed "Xb".
+
+The tables are kept in the compiled pattern while newline_anchor
+is a field that the caller of re_search may set at any time, so
+remember for which value the tables were built, and discard them
+when a search finds another.  This is done in regexec and
+re_search_stub, under the lock, and not in re_search_internal: one
+more test there made clang (arm64) compile that function's main
+loop into 4% more instructions.
+
+* lib/regex_internal.h (struct re_dfa_t): New member
+trtable_newline_anchor.
+* lib/regexec.c (sync_trtables): New function.
+(regexec, re_search_stub): Call it, to discard the transition
+tables if newline_anchor has changed since they were built.
+(build_trtable, group_nodes_into_DFAstates): Give a newline its
+special context only if newline_anchor is set.
+* tests/test-regex.c (main): Test it.
+---
+ ChangeLog            | 12 +++++++
+ lib/regex_internal.h |  3 ++
+ lib/regexec.c        | 44 +++++++++++++++++++++++--
+ tests/test-regex.c   | 76 ++++++++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 132 insertions(+), 3 deletions(-)
+
+diff --git a/ChangeLog b/ChangeLog
+index 3cc8b2d94d..b5fc2b9504 100644
+--- a/ChangeLog
++++ b/ChangeLog
+@@ -1,3 +1,15 @@
++2026-12-09  jasisz  <jasisz@gmail.com>
++
++	regex: without newline_anchor, ^ and $ do not match at a newline
++	* lib/regex_internal.h (struct re_dfa_t): New member
++	trtable_newline_anchor.
++	* lib/regexec.c (sync_trtables): New function.
++	(regexec, re_search_stub): Call it, to discard the transition
++	tables if newline_anchor has changed since they were built.
++	(build_trtable, group_nodes_into_DFAstates): Give a newline its
++	special context only if newline_anchor is set.
++	* tests/test-regex.c (main): Test it.
++
+ 2026-12-07  Paul Eggert  <eggert@cs.ucla.edu>
+ 
+ 	quotearg: beware xalloc_die recursion
+diff --git a/lib/regex_internal.h b/lib/regex_internal.h
+index cc421e6320..d5f13201b7 100644
+--- a/lib/regex_internal.h
++++ b/lib/regex_internal.h
+@@ -678,6 +678,9 @@ struct re_dfa_t
+   unsigned int is_utf8 : 1;
+   unsigned int map_notascii : 1;
+   unsigned int word_ops_used : 1;
++  /* The value of regex_t's newline_anchor for which the transition
++     tables of the states were built.  */
++  unsigned int trtable_newline_anchor : 1;
+   int mb_cur_max;
+   bitset_t word_char;
+   reg_syntax_t syntax;
+diff --git a/lib/regexec.c b/lib/regexec.c
+index def8202d14..deea8d7dc1 100644
+--- a/lib/regexec.c
++++ b/lib/regexec.c
+@@ -152,6 +152,7 @@ static reg_errcode_t expand_bkref_cache (re_match_context_t *mctx,
+ 					 re_node_set *cur_nodes, Idx cur_str,
+ 					 Idx subexp_num, int type);
+ static bool build_trtable (const re_dfa_t *dfa, re_dfastate_t *state);
++static void sync_trtables (const regex_t *preg);
+ static int check_node_accept_bytes (const re_dfa_t *dfa, Idx node_idx,
+ 				    const re_string_t *input, Idx idx);
+ #ifdef _LIBC
+@@ -206,6 +207,7 @@ regexec (const regex_t *__restrict preg, const char *__restrict string,
+     }
+ 
+   lock_lock (dfa->lock);
++  sync_trtables (preg);
+   if (preg->no_sub)
+     err = re_search_internal (preg, string, length, start, length,
+ 			      length, 0, NULL, eflags);
+@@ -383,6 +385,7 @@ re_search_stub (struct re_pattern_buffer *bufp, const char *string, Idx length,
+     last_start = 0;
+ 
+   lock_lock (dfa->lock);
++  sync_trtables (bufp);
+ 
+   eflags |= (bufp->not_bol) ? REG_NOTBOL : 0;
+   eflags |= (bufp->not_eol) ? REG_NOTEOL : 0;
+@@ -3313,6 +3316,32 @@ expand_bkref_cache (re_match_context_t *mctx, re_node_set *cur_nodes,
+   return REG_NOERROR;
+ }
+ 
++/* The transition tables depend on PREG->newline_anchor, which the
++   caller may have changed since they were built.  If so, free the
++   tables of all the states of PREG's DFA, so that they will be built
++   again when needed.  The caller holds the DFA's lock.  */
++
++static void
++sync_trtables (const regex_t *preg)
++{
++  re_dfa_t *dfa = preg->buffer;
++  if (__glibc_likely (dfa->trtable_newline_anchor == preg->newline_anchor))
++    return;
++  if (dfa->state_table != NULL)
++    for (re_hashval_t i = 0; i <= dfa->state_hash_mask; i++)
++      {
++	struct re_state_table_entry *entry = dfa->state_table + i;
++	for (Idx j = 0; j < entry->num; j++)
++	  {
++	    re_dfastate_t *state = entry->array[j];
++	    re_free (state->trtable);
++	    re_free (state->word_trtable);
++	    state->trtable = state->word_trtable = NULL;
++	  }
++      }
++  dfa->trtable_newline_anchor = preg->newline_anchor;
++}
++
+ /* Build transition table for the state.
+    Return true if successful.  */
+ 
+@@ -3403,8 +3432,13 @@ build_trtable (const re_dfa_t *dfa, re_dfastate_t *state)
+ 	  if (dest_states[i] != dest_states_word[i] && dfa->mb_cur_max > 1)
+ 	    need_word_trtable = true;
+ 
+-	  dest_states_nl[i] = re_acquire_state_context (&err, dfa, &follows,
+-							CONTEXT_NEWLINE);
++	  /* A newline is an ordinary character unless newline_anchor
++	     is set.  */
++	  dest_states_nl[i]
++	    = (dfa->trtable_newline_anchor
++	       ? re_acquire_state_context (&err, dfa, &follows,
++					   CONTEXT_NEWLINE)
++	       : dest_states[i]);
+ 	  if (__glibc_unlikely (dest_states_nl[i] == NULL && err != REG_NOERROR))
+ 	    goto out_free;
+ 	}
+@@ -3563,7 +3597,11 @@ group_nodes_into_DFAstates (const re_dfa_t *dfa, const re_dfastate_t *state,
+ 	{
+ 	  if (constraint & NEXT_NEWLINE_CONSTRAINT)
+ 	    {
+-	      bool accepts_newline = bitset_contain (accepts, NEWLINE_CHAR);
++	      /* Without newline_anchor no character has a newline
++		 context: only the end of the buffer has.  */
++	      bool accepts_newline = (dfa->trtable_newline_anchor
++				      && bitset_contain (accepts,
++							 NEWLINE_CHAR));
+ 	      bitset_empty (accepts);
+ 	      if (accepts_newline)
+ 		bitset_set (accepts, NEWLINE_CHAR);
+diff --git a/tests/test-regex.c b/tests/test-regex.c
+index b0a22b54f4..a5486acd16 100644
+--- a/tests/test-regex.c
++++ b/tests/test-regex.c
+@@ -328,6 +328,82 @@ main ()
+   else
+     regfree (&regex);
+ 
++  /* Without REG_NEWLINE, '$' matched before a newline and '^' after
++     one when the pattern went on to match, or had matched, that
++     newline.  */
++  {
++    static struct
++    {
++      char const *pattern;
++      char const *string;
++      regoff_t so, eo;          /* The match; so < 0 if none.  */
++      regoff_t nl_so, nl_eo;    /* The same with REG_NEWLINE.  */
++    } const tests[] =
++      {
++        { "a$", "a\nb", -1, -1, 0, 1 },
++        { "a$\n", "a\nb", -1, -1, 0, 2 },
++        { "a$\n", "a\n", -1, -1, 0, 2 },
++        { "a$.", "a\nb", -1, -1, -1, -1 },
++        { "a$[^x]", "a\nb", -1, -1, -1, -1 },
++        { "^b", "a\nb", -1, -1, 2, 3 },
++        { "\n^b", "a\nb", -1, -1, 1, 3 },
++        { ".^b", "a\nb", -1, -1, -1, -1 },
++        { "a\n^$", "a\n", -1, -1, 0, 2 },
++        { "a$\n|b", "a\nb", 2, 3, 0, 2 },
++        { "b|\n^b", "a\nb", 2, 3, 1, 3 },
++        { "a\n$", "a\n", 0, 2, 0, 2 },
++        { "^a\nb$", "a\nb", 0, 3, 0, 3 },
++      };
++    for (size_t i = 0; i < sizeof tests / sizeof *tests; i++)
++      for (int k = 0; k < 4; k++)
++        {
++          regex_t re;
++          regmatch_t rm[2];
++          int nmatch = k & 1 ? 0 : 2;
++          regoff_t so = k & 2 ? tests[i].nl_so : tests[i].so;
++          regoff_t eo = k & 2 ? tests[i].nl_eo : tests[i].eo;
++          int ret = regcomp (&re, tests[i].pattern,
++                             (REG_EXTENDED | (nmatch ? 0 : REG_NOSUB)
++                              | (k & 2 ? REG_NEWLINE : 0)));
++          if (ret)
++            {
++              report_error ("regcomp '%s' failed (%d)", tests[i].pattern, ret);
++              continue;
++            }
++          ret = regexec (&re, tests[i].string, nmatch, rm, 0);
++          if (so < 0
++              ? ret != REG_NOMATCH
++              : (ret != 0
++                 || (nmatch && (rm[0].rm_so != so || rm[0].rm_eo != eo))))
++            report_error ("regexec '%s'%s with nmatch %d returned %d",
++                          tests[i].pattern, k & 2 ? " with REG_NEWLINE" : "",
++                          nmatch, ret);
++          regfree (&re);
++        }
++
++    /* newline_anchor may be changed between searches.  */
++    static char const pat[] = "a$\n";
++    static char const data[] = "a\nb";
++    re_set_syntax (RE_SYNTAX_POSIX_EXTENDED);
++    memset (&regex, 0, sizeof regex);
++    s = re_compile_pattern (pat, sizeof pat - 1, &regex);
++    if (s)
++      report_error ("%s: %s", pat, s);
++    else
++      {
++        for (int k = 0; k < 4; k++)
++          {
++            regex.newline_anchor = k & 1;
++            int ret = re_search (&regex, data, sizeof data - 1,
++                                 0, sizeof data - 1, NULL);
++            if (ret != (k & 1 ? 0 : -1))
++              report_error ("re_search '%s' with newline_anchor %d"
++                            " returned %d", pat, k & 1, ret);
++          }
++        regfree (&regex);
++      }
++  }
++
+   /* REG_STARTEND was added to glibc on 2004-01-15.
+      Reject older versions.  */
+   if (REG_STARTEND == 0)
+-- 
+2.50.1 (Apple Git-155)
+

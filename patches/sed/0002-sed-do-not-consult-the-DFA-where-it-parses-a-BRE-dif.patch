@@ -1,0 +1,228 @@
+From 19b4c02b8938adde482bd40b47e446b945751829 Mon Sep 17 00:00:00 2001
+From: jasisz <jasisz@gmail.com>
+Date: Tue, 8 Dec 2026 22:01:36 +0100
+Subject: [PATCH 2/5] sed: do not consult the DFA where it parses a BRE
+ differently
+
+In a BRE, regex takes a '*' or an interval right after one of
+\< \> \b \B \` \' for ordinary characters, as it does after ^.
+dfa.c takes it for a repetition of the preceding assertion.  So
+'x\>*' matches "x*" for regex and "x" for the DFA, and sed's answer
+was the DFA's whenever the DFA had the last word: its "no match"
+always, and its "match" for an address with the M modifier in a
+single-byte locale.
+
+  $ echo 'x*' | sed -n '/x\>*$/p'
+  $ echo x | LC_ALL=C sed -n '/x\>*/Mp'
+  x
+  $ echo x | LC_ALL=C sed -n 's/x\>*/X/Mp'
+  $
+
+where the first should print "x*" and the second nothing.
+
+The proper fix is for dfa.c to parse these as regex does.  Until
+then, leave such a regex to regex alone.
+
+* sed/sed.h (struct regex): New member nodfa.
+* sed/regexp.c (compile_regex_1): Set it for a regex in which a '*'
+or a backslash may follow one of those six operators.
+(match_regex): Do not run the DFA when it is set.
+* testsuite/regex-dfa-parse.sh: New test.
+* testsuite/local.mk (T): Add it.
+* NEWS (Bug fixes): Mention it.
+---
+ NEWS                         |  9 ++++
+ sed/regexp.c                 | 35 ++++++++++++----
+ sed/sed.h                    |  1 +
+ testsuite/local.mk           |  1 +
+ testsuite/regex-dfa-parse.sh | 80 ++++++++++++++++++++++++++++++++++++
+ 5 files changed, 117 insertions(+), 9 deletions(-)
+ create mode 100755 testsuite/regex-dfa-parse.sh
+
+diff --git a/NEWS b/NEWS
+index e2bffff..7771214 100644
+--- a/NEWS
++++ b/NEWS
+@@ -45,6 +45,15 @@ GNU sed NEWS                                    -*- outline -*-
+     $ printf 'a\nb\n' | sed -n 'N;/\`b/Mp'
+   [bug introduced in sed 4.3]
+ 
++  In a basic regular expression, a '*', '\+', '\?' or '\{' right
++  after one of \< \> \b \B \` \' is again taken for ordinary
++  characters in all cases, as it is after '^'.  Formerly sed's two
++  matchers disagreed about it, and the answer depended on the command,
++  the M modifier and the locale.  This printed nothing, although
++  'x\>*$' matches the line:
++    $ echo 'x*' | sed -n '/x\>*$/p'
++  [bug introduced in sed 4.3]
++
+ 
+ * Noteworthy changes in release 4.10 (2026-04-21) [stable]
+ 
+diff --git a/sed/regexp.c b/sed/regexp.c
+index fbb02e2..dbbc225 100644
+--- a/sed/regexp.c
++++ b/sed/regexp.c
+@@ -118,15 +118,32 @@ compile_regex_1 (struct regex *new_regex, int needed_sub)
+   dfasyntax (new_regex->dfa, &localeinfo, syntax, dfaopts);
+   dfacomp (new_regex->re, new_regex->sz, new_regex->dfa, 1);
+ 
+-  /* The DFA takes \` for ^ and \' for $, which is wrong once the buffer
+-     holds several lines and REG_NEWLINE is set.  Note a regex that may
+-     contain one of them: any '`' or '\'' after a backslash counts, as
+-     wrongly noting one costs only speed.  */
+-  new_regex->bufanchor = false;
++  /* dfa.c and regex disagree about two things, both to do with a
++     backslash and one of the characters `'<>bB.  Look for them in the
++     text of the regex: any such character after a backslash counts, as
++     wrongly noting one costs only speed.
++
++     The DFA takes \` for ^ and \' for $, which is wrong once the buffer
++     holds several lines and REG_NEWLINE is set.
++
++     In a BRE, regex takes a '*' or an interval after one of the six
++     for ordinary characters, as it does after ^, while dfa.c takes it
++     for a repetition: 'x\>*' matches "x*" for the one and "x" for the
++     other.  Such a regex gets no help from the DFA.  */
++  new_regex->bufanchor = new_regex->nodfa = false;
+   for (idx_t i = 1; i < new_regex->sz; i++)
+-    if ((new_regex->re[i] == '`' || new_regex->re[i] == '\'')
+-        && new_regex->re[i - 1] == '\\')
+-      new_regex->bufanchor = true;
++    if (new_regex->re[i - 1] == '\\')
++      switch (new_regex->re[i])
++        {
++        case '`': case '\'':
++          new_regex->bufanchor = true;
++          FALLTHROUGH;
++        case '<': case '>': case 'b': case 'B':
++          if (i + 1 < new_regex->sz
++              && (new_regex->re[i + 1] == '*' || new_regex->re[i + 1] == '\\'))
++            new_regex->nodfa = true;
++          break;
++        }
+ 
+   /* The patterns which consist of only ^ or $ often appear in
+      substitution, but regex and dfa are not good at them, as regex does
+@@ -271,7 +288,7 @@ match_regex (struct regex *regex, char *buf, idx_t buflen,
+       return 1;
+     }
+ 
+-  if (buf_start_offset == 0)
++  if (buf_start_offset == 0 && !regex->nodfa)
+     {
+       struct dfa *superset = dfasuperset (regex->dfa);
+ 
+diff --git a/sed/sed.h b/sed/sed.h
+index 5a3081f..5b50951 100644
+--- a/sed/sed.h
++++ b/sed/sed.h
+@@ -64,6 +64,7 @@ struct regex {
+   bool begline;
+   bool endline;
+   bool bufanchor;	/* may contain \` or \' */
++  bool nodfa;		/* dfa.c may parse it differently from regex */
+   char re[FLEXIBLE_ARRAY_MEMBER];
+ };
+ 
+diff --git a/testsuite/local.mk b/testsuite/local.mk
+index 3de3f61..1223b60 100644
+--- a/testsuite/local.mk
++++ b/testsuite/local.mk
+@@ -88,6 +88,7 @@ T =					\
+   testsuite/range-overlap.sh		\
+   testsuite/read-error-stale-errno.sh	\
+   testsuite/recursive-escape-c.sh	\
++  testsuite/regex-dfa-parse.sh		\
+   testsuite/regex-errors.sh		\
+   testsuite/regex-max-int.sh		\
+   testsuite/sandbox.sh			\
+diff --git a/testsuite/regex-dfa-parse.sh b/testsuite/regex-dfa-parse.sh
+new file mode 100755
+index 0000000..f093487
+--- /dev/null
++++ b/testsuite/regex-dfa-parse.sh
+@@ -0,0 +1,80 @@
++#!/bin/sh
++# Test a '*', '\+', '\?' or an interval right after \< \> \b \B \` or \'
++# in a BRE.
++# regex takes it for an ordinary character, as after ^; dfa.c takes it
++# for a repetition.  From sed 4.3 to 4.10 the answer was the DFA's when
++# it said "no match", and for an address with M also when it said "match".
++
++# Copyright (C) 2026 Free Software Foundation, Inc.
++
++# This program is free software: you can redistribute it and/or modify
++# it under the terms of the GNU General Public License as published by
++# the Free Software Foundation, either version 3 of the License, or
++# (at your option) any later version.
++
++# This program is distributed in the hope that it will be useful,
++# but WITHOUT ANY WARRANTY; without even the implied warranty of
++# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++# GNU General Public License for more details.
++
++# You should have received a copy of the GNU General Public License
++# along with this program.  If not, see <https://www.gnu.org/licenses/>.
++. "${srcdir=.}/testsuite/init.sh"; path_prepend_ ./sed
++print_ver_ sed
++
++# Usage: check EXPECTED INPUT SED-ARG...
++# EXPECTED and INPUT are printf formats.
++check ()
++{
++  printf "$1" > exp || framework_failure_
++  printf "$2" > in || framework_failure_
++  shift 2
++  sed "$@" in > out 2> err || fail=1
++  compare exp out || { echo "failed: sed $*" >&2; fail=1; }
++  compare /dev/null err || fail=1
++}
++
++# Addresses.
++check 'x*\n'       'x\nx*\n'    -n '/x\>*/p'
++check 'x*\n'       'x\nx*\n'    -n '/x\>*/Mp'
++check 'x*\n'       'x\nx*\n'    -n '/x\>*$/p'
++check 'x*\n'       'x\nx*\n'    -n '/x\>*$/Mp'
++check ''           'x\nx*\n'    -n '/x\<*/Mp'
++check 'x*y\n'      'x\nx*y\n'   -n '/x\b*y/p'
++check 'x*y\n'      'x\nx*y\n'   -n '/x\b*y/Mp'
++check 'a* b\n'     'a b\na* b\n' -n '/a\b* b/p'
++check 'a* b\n'     'a b\na* b\n' -n '/a\b* b/Mp'
++check ''           'a b\na* b\n' -n '/a\B*/Mp'
++check ''           'xy\nx*y\n'  -n '/x\B*y/p'
++check ''           'x\nx*\n'    -n '/x\`*/Mp'
++check ''           'x\nx*\n'    -n "/x\\'*/Mp"
++check ''           'x\nx*\n'    -n "/x\\'*/p"
++check 'x{2}\n'     'x\nx{2}\n'  -n '/x\>\{2\}/p'
++check 'x{2}\n'     'x\nx{2}\n'  -n '/x\>\{2\}/Mp'
++check 'x+\n'       'x\nx+\n'    -n '/x\>\+/p'
++check 'x+\n'       'x\nx+\n'    -n '/x\>\+/Mp'
++check 'x?\n'       'x\nx?\n'    -n '/x\>\?/p'
++check 'x?\n'       'x\nx?\n'    -n '/x\>\?/Mp'
++
++# The same operators and the '*' written as escapes.
++check 'x*\n'       'x\nx*\n'    -n '/x\x5c>\x2a$/p'
++check 'x*\n'       'x\nx*\n'    -n '/x\>\x2a/Mp'
++check 'x*\n'       'x\nx*\n'    -n '/x\o134>\d42/Mp'
++
++# The 's' command.
++check 'x\nX\n'     'x\nx*\n'    's/x\>*/X/'
++check 'x\nX\n'     'x\nx*\n'    's/x\>*$/X/M'
++check 'a b\nX\n'   'a b\na* b\n' 's/a\b* b/X/'
++check 'x\nx*\n'    'x\nx*\n'    "s/x\\'*/X/M"
++
++# At the start of a regex both take the '*' for an ordinary character.
++check ''           'x\n*x\n'    -n '/\<*x/p'
++check ''           'x\n*x\n'    -n '/\<*x/Mp'
++check '*x\n'       'x\n*x\n'    -n '/^*x/p'
++check '*x\n'       'x\n*x\n'    -n '/\`*x/Mp'
++
++# A repetition of a group that holds only an anchor is one for both.
++check 'xy\n'       'x\nxy\n'    -n '/x\(\>\)*y/p'
++check 'x\nx\n'     'x\nx\n'     -n '/x\(\>\)*$/Mp'
++
++Exit $fail
+-- 
+2.50.1 (Apple Git-155)
+

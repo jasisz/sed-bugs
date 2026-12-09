@@ -1,0 +1,165 @@
+From b1c873bec24b241aad1185e604f34a39181247c2 Mon Sep 17 00:00:00 2001
+From: jasisz <jasisz@gmail.com>
+Date: Tue, 8 Dec 2026 22:11:17 +0100
+Subject: [PATCH] dfa: parse a repetition after \< \> \b \B \` \' as regex does
+
+In a BRE, regex takes a '*', '\+', '\?' or '\{' that comes right
+after one of these operators for ordinary characters, as it does
+after '^' (see the ANCHOR case of parse_expression in regcomp.c).
+dfa.c took it for a repetition of the assertion, so the DFA and
+regex accepted different strings: 'x\>*' matches "x*" for regex
+and "x" for the DFA.  grep then gave different answers for the
+same pattern and line, depending on whether the DFA or regex had
+the last word:
+  $ echo x | LC_ALL=C grep -c 'x\>*'
+  1
+  $ echo x | LC_ALL=en_US.UTF-8 grep -c 'x\>*'
+  0
+
+* lib/dfa.c (lex): After \` \' \< \> \b \B, set laststart, so
+that the repetition operators are handled as at the start of an
+expression.
+* tests/test-dfa-match-aux.c (main): Accept a fourth argument,
+"grep", for the syntax of a BRE.
+* tests/test-dfa-match.sh: Test it.
+---
+ ChangeLog                  | 22 ++++++++++++++++++++++
+ lib/dfa.c                  |  6 ++++++
+ tests/test-dfa-match-aux.c |  7 ++++++-
+ tests/test-dfa-match.sh    | 19 +++++++++++++++++++
+ 4 files changed, 53 insertions(+), 1 deletion(-)
+
+diff --git a/ChangeLog b/ChangeLog
+index 3cc8b2d94d..0352842953 100644
+--- a/ChangeLog
++++ b/ChangeLog
+@@ -1,3 +1,25 @@
++2026-12-08  jasisz  <jasisz@gmail.com>
++
++	dfa: parse a repetition after \< \> \b \B \` \' as regex does
++	In a BRE, regex takes a '*', '\+', '\?' or '\{' that comes right
++	after one of these operators for ordinary characters, as it does
++	after '^' (see the ANCHOR case of parse_expression in regcomp.c).
++	dfa.c took it for a repetition of the assertion, so the DFA and
++	regex accepted different strings: 'x\>*' matches "x*" for regex
++	and "x" for the DFA.  grep then gave different answers for the
++	same pattern and line, depending on whether the DFA or regex had
++	the last word:
++	  $ echo x | LC_ALL=C grep -c 'x\>*'
++	  1
++	  $ echo x | LC_ALL=en_US.UTF-8 grep -c 'x\>*'
++	  0
++	* lib/dfa.c (lex): After \` \' \< \> \b \B, set laststart, so
++	that the repetition operators are handled as at the start of an
++	expression.
++	* tests/test-dfa-match-aux.c (main): Accept a fourth argument,
++	"grep", for the syntax of a BRE.
++	* tests/test-dfa-match.sh: Test it.
++
+ 2026-12-07  Paul Eggert  <eggert@cs.ucla.edu>
+ 
+ 	quotearg: beware xalloc_die recursion
+diff --git a/lib/dfa.c b/lib/dfa.c
+index b84d86feef..5bf702cda9 100644
+--- a/lib/dfa.c
++++ b/lib/dfa.c
+@@ -1270,6 +1270,7 @@ lex (struct dfa *dfa)
+             goto stray_backslash;
+ 
+           /* FIXME: should be beginning of string */
++          dfa->lex.laststart = true;
+           return dfa->lex.lasttok = BEGLINE;
+ 
+         case '\'':
+@@ -1279,6 +1280,7 @@ lex (struct dfa *dfa)
+             goto stray_backslash;
+ 
+           /* FIXME: should be end of string */
++          dfa->lex.laststart = true;
+           return dfa->lex.lasttok = ENDLINE;
+ 
+         case '<':
+@@ -1287,6 +1289,7 @@ lex (struct dfa *dfa)
+           if (dfa->syntax.syntax_bits & RE_NO_GNU_OPS)
+             goto stray_backslash;
+ 
++          dfa->lex.laststart = true;
+           return dfa->lex.lasttok = BEGWORD;
+ 
+         case '>':
+@@ -1295,6 +1298,7 @@ lex (struct dfa *dfa)
+           if (dfa->syntax.syntax_bits & RE_NO_GNU_OPS)
+             goto stray_backslash;
+ 
++          dfa->lex.laststart = true;
+           return dfa->lex.lasttok = ENDWORD;
+ 
+         case 'b':
+@@ -1303,6 +1307,7 @@ lex (struct dfa *dfa)
+           if (dfa->syntax.syntax_bits & RE_NO_GNU_OPS)
+             goto stray_backslash;
+ 
++          dfa->lex.laststart = true;
+           return dfa->lex.lasttok = LIMWORD;
+ 
+         case 'B':
+@@ -1311,6 +1316,7 @@ lex (struct dfa *dfa)
+           if (dfa->syntax.syntax_bits & RE_NO_GNU_OPS)
+             goto stray_backslash;
+ 
++          dfa->lex.laststart = true;
+           return dfa->lex.lasttok = NOTLIMWORD;
+ 
+         case '?':
+diff --git a/tests/test-dfa-match-aux.c b/tests/test-dfa-match-aux.c
+index 918ccba132..07b9c974aa 100644
+--- a/tests/test-dfa-match-aux.c
++++ b/tests/test-dfa-match-aux.c
+@@ -62,8 +62,13 @@ main (int argc, char **argv)
+   setlocale (LC_ALL, "");
+   init_localeinfo (&localeinfo);
+ 
++  /* The optional fourth argument "grep" asks for the syntax of a BRE,
++     as in grep; the default is that of an ERE, as in grep -E.  */
++  reg_syntax_t syntax = (argc > 4 && strcmp (argv[4], "grep") == 0
++                         ? RE_SYNTAX_GREP : RE_SYNTAX_EGREP);
++
+   dfa = dfaalloc ();
+-  dfasyntax (dfa, &localeinfo, RE_SYNTAX_EGREP | RE_NO_EMPTY_RANGES, 0);
++  dfasyntax (dfa, &localeinfo, syntax | RE_NO_EMPTY_RANGES, 0);
+   dfacomp (argv[1], strlen (argv[1]), dfa, 0);
+ 
+   beg = argv[2];
+diff --git a/tests/test-dfa-match.sh b/tests/test-dfa-match.sh
+index 61f37eacd0..f93524b099 100755
+--- a/tests/test-dfa-match.sh
++++ b/tests/test-dfa-match.sh
+@@ -42,6 +42,25 @@ in=$(printf "bb\nbb")
+ $timeout_10 ${CHECKER} test-dfa-match-aux a "$in" 1 > out || fail=1
+ compare /dev/null out || fail=1
+ 
++# In a BRE, a repetition operator right after \< \> \b \B \` \' is
++# an ordinary character, as it is for regex: 'x\>*' matches "x*", not "x".
++for re in 'x\<*' 'x\>*' 'x\b*' '-\B*' 'x\`*' "x\\'*" \
++          'x\>\+' 'x\>\?' 'x\>\{1\}'; do
++  case $re in -*) in=-;; *) in=x;; esac
++  LC_ALL=C ${CHECKER} test-dfa-match-aux "$re" "$in" 0 grep > out || fail=1
++  compare /dev/null out || fail=1
++done
++echo 2 > exp
++for re in 'x\>*' 'x\b*' '-\B*' 'x\>\+' 'x\>\?'; do
++  case $re in -*) in='-*';; *\+) in='x+';; *\?) in='x?';; *) in='x*';; esac
++  LC_ALL=C ${CHECKER} test-dfa-match-aux "$re" "$in" 0 grep > out || fail=1
++  compare exp out || fail=1
++done
++# In an ERE it stays an operator.
++echo 1 > exp
++LC_ALL=C ${CHECKER} test-dfa-match-aux 'x\>*' 'x*' > out || fail=1
++compare exp out || fail=1
++
+ # If the platform supports U+00E9 LATIN SMALL LETTER E WITH ACUTE,
+ # test U+D45C HANGUL SYLLABLE PYO.
+ U_00E9=$(printf '\303\251\n')
+-- 
+2.50.1 (Apple Git-155)
+
